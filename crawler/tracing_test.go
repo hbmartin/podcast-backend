@@ -30,6 +30,11 @@ func TestCrawlIsTracedWithoutTheFeedURL(t *testing.T) {
 		if r.URL.Path == "/drop" {
 			panic(http.ErrAbortHandler)
 		}
+		if r.URL.Path == "/bad-redirect" {
+			w.Header().Set("Location", "http://[broken/feed?token=secret")
+			w.WriteHeader(http.StatusFound)
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 		w.(http.Flusher).Flush()
 		time.Sleep(slowBody)
@@ -40,8 +45,10 @@ func TestCrawlIsTracedWithoutTheFeedURL(t *testing.T) {
 
 	_, err = c.EnsurePodcast(context.Background(), server.URL+"/feed?token=secret")
 	require.NoError(t, err)
-	_, err = c.EnsurePodcast(context.Background(), server.URL+"/drop?token=secret")
-	require.ErrorContains(t, err, "secret", "the error itself holds the URL")
+	for _, path := range []string{"/drop", "/bad-redirect"} {
+		_, err = c.EnsurePodcast(context.Background(), server.URL+path+"?token=secret")
+		require.ErrorContains(t, err, "secret", "the error itself holds the URL")
+	}
 
 	spans := recorder.Ended()
 	names := make([]string, len(spans))
@@ -49,7 +56,7 @@ func TestCrawlIsTracedWithoutTheFeedURL(t *testing.T) {
 		names[i] = span.Name()
 		assert.NotContains(t, fmt.Sprint(span.Attributes(), span.Status(), span.Events()), "secret")
 	}
-	require.Equal(t, []string{"fetch feed", "store episodes", "crawl podcast", "fetch feed", "crawl podcast"}, names)
+	require.Equal(t, []string{"fetch feed", "store episodes", "crawl podcast", "fetch feed", "crawl podcast", "fetch feed", "crawl podcast"}, names)
 	fetch, crawl := spans[0], spans[2]
 	assert.Equal(t, crawl.SpanContext().SpanID(), fetch.Parent().SpanID())
 	assert.GreaterOrEqual(t, fetch.EndTime().Sub(fetch.StartTime()), slowBody, "downloading the body is part of the fetch")
@@ -60,6 +67,6 @@ func TestCrawlIsTracedWithoutTheFeedURL(t *testing.T) {
 	assert.Equal(t, map[string]any{
 		"server.address": "127.0.0.1", "http.response.status_code": int64(200), "feed.size_bytes": int64(len(fixture)),
 	}, got)
-	assert.Equal(t, sdktrace.Status{Code: codes.Error, Description: "EOF"}, spans[3].Status())
+	assert.Equal(t, sdktrace.Status{Code: codes.Error, Description: "unexpected EOF"}, spans[3].Status())
 	assert.Equal(t, codes.Error, spans[4].Status().Code)
 }

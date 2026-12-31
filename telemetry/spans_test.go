@@ -4,9 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"syscall"
 	"testing"
 
 	"github.com/alicebob/miniredis/v2"
@@ -165,23 +169,28 @@ func TestTraceWorkMarksFailures(t *testing.T) {
 	spans := recorder.Ended()
 	require.Len(t, spans, 3)
 	assert.Equal(t, sdktrace.Status{Code: codes.Unset}, spans[0].Status())
-	assert.Equal(t, sdktrace.Status{Code: codes.Error, Description: "boom"}, spans[1].Status())
+	assert.Equal(t, sdktrace.Status{Code: codes.Error, Description: "*errors.errorString"}, spans[1].Status())
 	assert.Equal(t, sdktrace.Status{Code: codes.Error, Description: "panicked"}, spans[2].Status())
 }
 
 func TestDescribeErrorKeepsPrivateDataOut(t *testing.T) {
-	cause := errors.New("connection refused")
-	private := &url.Error{Op: "Get", URL: "https://feeds.example.com/private?token=secret", Err: cause}
+	getURL := func(cause error) error {
+		return fmt.Errorf("fetch: %w", &url.Error{Op: "Get", URL: "https://feeds.example.com/private?token=secret", Err: cause})
+	}
 	tests := map[string]struct {
 		err  error
 		want string
 	}{
-		"plain":            {err: cause, want: "connection refused"},
-		"URL":              {err: private, want: "connection refused"},
-		"wrapped URL":      {err: fmt.Errorf("fetch: %w", private), want: "connection refused"},
-		"formatted URL":    {err: fmt.Errorf("%w: %v", errors.New("retry later"), private), want: "retry later"},
-		"joined":           {err: errors.Join(private, errors.New("second")), want: "connection refused"},
-		"wrapped Postgres": {err: fmt.Errorf("save: %w", &pgconn.PgError{Code: "22P02", Message: `invalid input syntax for type uuid: "secret"`}), want: "SQLSTATE 22P02"},
+		"unknown":     {err: errors.New("secret"), want: "*errors.errorString"},
+		"unknown URL": {err: getURL(fmt.Errorf("failed to parse Location header %q", "/feed?token=secret")), want: "*errors.errorString"},
+		"joined":      {err: errors.Join(getURL(syscall.ECONNREFUSED), errors.New("secret")), want: "connection refused"},
+		"dial":        {err: getURL(&net.OpError{Op: "dial", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}), want: "connection refused"},
+		"DNS":         {err: getURL(&net.DNSError{Err: "no such host", Name: "secret", IsNotFound: true}), want: "DNS lookup failed"},
+		"DNS timeout": {err: getURL(&net.DNSError{Err: "timeout", Name: "secret", IsTimeout: true}), want: "timeout"},
+		"deadline":    {err: getURL(context.DeadlineExceeded), want: "timeout"},
+		"canceled":    {err: getURL(context.Canceled), want: "canceled"},
+		"cut off":     {err: getURL(io.ErrUnexpectedEOF), want: "unexpected EOF"},
+		"Postgres":    {err: fmt.Errorf("save: %w", &pgconn.PgError{Code: "22P02", Message: `invalid input syntax for type uuid: "secret"`}), want: "SQLSTATE 22P02"},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {

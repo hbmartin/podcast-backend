@@ -3,9 +3,13 @@ package telemetry
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync/atomic"
+	"syscall"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/redis/go-redis/v9"
@@ -85,22 +89,40 @@ func End(span trace.Span, err error) {
 	span.End()
 }
 
-// describeError keeps private data out of exported spans. Postgres and Redis
-// messages can quote stored values, and URL errors include the whole URL, which
-// for a private feed contains the subscriber's access token. For other errors
-// only the innermost cause is used, because the messages around it can repeat
-// any of those.
+// describeError keeps private data out of exported spans. Error messages often
+// quote what they failed on: Postgres and Redis repeat stored values, and HTTP
+// errors repeat URLs, which for a private feed contain the subscriber's access
+// token. So only errors known to be safe are described, and any other is
+// reduced to its Go type. The full message is still returned to the caller.
 func describeError(err error) string {
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
+	var (
+		pgErr    *pgconn.PgError
+		redisErr redis.Error
+		timeout  interface{ Timeout() bool }
+		dnsErr   *net.DNSError
+		errno    syscall.Errno
+	)
+	switch {
+	case errors.Is(err, errPanicked):
+		return errPanicked.Error()
+	case errors.As(err, &pgErr):
 		return "SQLSTATE " + pgErr.Code
-	}
-	var redisErr redis.Error
-	if errors.As(err, &redisErr) {
+	case errors.As(err, &redisErr):
 		code, _, _ := strings.Cut(redisErr.Error(), " ")
 		return "redis " + code
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.As(err, &timeout) && timeout.Timeout():
+		return "timeout"
+	case errors.As(err, &dnsErr):
+		return "DNS lookup failed"
+	case errors.As(err, &errno):
+		return errno.Error()
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return "unexpected EOF"
+	default:
+		return fmt.Sprintf("%T", rootCause(err))
 	}
-	return rootCause(err).Error()
 }
 
 func rootCause(err error) error {
