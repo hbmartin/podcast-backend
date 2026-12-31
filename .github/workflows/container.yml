@@ -150,7 +150,13 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          tags="$(crane ls "${IMAGE}")"
+          # The first publish creates the package, so an unknown name means there
+          # is nothing to overwrite. Any other registry error still fails closed.
+          if ! tags="$(crane ls "${IMAGE}" 2>"$RUNNER_TEMP/crane-error.txt")"; then
+            cat "$RUNNER_TEMP/crane-error.txt" >&2
+            grep -F -q "NAME_UNKNOWN" "$RUNNER_TEMP/crane-error.txt" || exit 1
+            tags=""
+          fi
           if grep -F -x -q "$VERSION" <<<"$tags"; then
             echo "::error::${IMAGE}:${VERSION} already exists; immutable versions are never overwritten (re-runs must not republish)"
             exit 1

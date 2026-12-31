@@ -2292,7 +2292,7 @@ SELECT e.id, e.uuid, e.guid
 FROM episodes e
 WHERE e.id > $1
   AND NOT EXISTS (
-      SELECT 1 FROM episode_aliases a WHERE a.catalog_uuid = e.uuid)
+      SELECT 1 FROM episode_aliases a WHERE a.catalog_uuid = e.uuid::text)
 ORDER BY e.id
 LIMIT $2
 `
