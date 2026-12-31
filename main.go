@@ -862,6 +862,33 @@ func healthProbeClient(certFile string) (*http.Client, error) {
 	return client, nil
 }
 
+// newEpisodesHook queues push delivery for newly crawled episodes. Crawls still
+// running when shutdown starts are allowed to finish, and their episodes are
+// only announced once, so the shutdown signal on ctx must not stop the enqueue.
+func newEpisodesHook(ctx context.Context, queueClient *tasks.QueueClient) func(podcastUuid string, episodeUuids []string) {
+	ctx = context.WithoutCancel(ctx)
+	return func(podcastUuid string, episodeUuids []string) {
+		if err := queueClient.EnqueueNotifyNewEpisodes(ctx, podcastUuid, episodeUuids); err != nil {
+			slog.Warn("Unable to enqueue push delivery", "podcast", podcastUuid, "error", err)
+		}
+	}
+}
+
+// socialPushHook queues social pushes. Like newEpisodesHook, it ignores the
+// shutdown signal so requests that finish during shutdown still notify people.
+func socialPushHook(ctx context.Context, queueClient *tasks.QueueClient) func(targetUserID int64, pushType int, actorHandle, actorDisplayName string, data map[string]string) {
+	ctx = context.WithoutCancel(ctx)
+	return func(targetUserID int64, pushType int, actorHandle, actorDisplayName string, data map[string]string) {
+		payload := tasks.SocialPushPayload{
+			TargetUserID: targetUserID, PushType: pushType,
+			ActorHandle: actorHandle, ActorDisplayName: actorDisplayName, Data: data,
+		}
+		if err := queueClient.EnqueueSocialPush(ctx, payload); err != nil {
+			slog.Warn("social push enqueue failed", "err", err)
+		}
+	}
+}
+
 func main() {
 	healthProbe := flag.Bool("health", false, "run the role-aware container health probe and exit")
 	flag.Parse()
@@ -989,11 +1016,7 @@ func main() {
 	}
 
 	if notifier != nil {
-		feedCrawler.OnNewEpisodes = func(podcastUuid string, episodeUuids []string) {
-			if err := queueClient.EnqueueNotifyNewEpisodes(ctx, podcastUuid, episodeUuids); err != nil {
-				slog.Warn("Unable to enqueue push delivery", "podcast", podcastUuid, "error", err)
-			}
-		}
+		feedCrawler.OnNewEpisodes = newEpisodesHook(ctx, queueClient)
 		// Person follows (Highlights B2): direct best-effort fan-out — the
 		// follower set is tiny compared to podcast push targets, and a lost
 		// notification on restart is acceptable for this personally-scoped alert.
@@ -1006,15 +1029,7 @@ func main() {
 	// Wire the social push seam: through the queue when available so sends
 	// survive restarts, else a direct best-effort goroutine.
 	if notifier != nil {
-		socialPushSeam = func(targetUserID int64, pushType int, actorHandle, actorDisplayName string, data map[string]string) {
-			payload := tasks.SocialPushPayload{
-				TargetUserID: targetUserID, PushType: pushType,
-				ActorHandle: actorHandle, ActorDisplayName: actorDisplayName, Data: data,
-			}
-			if err := queueClient.EnqueueSocialPush(ctx, payload); err != nil {
-				slog.Warn("social push enqueue failed", "err", err)
-			}
-		}
+		socialPushSeam = socialPushHook(ctx, queueClient)
 	}
 
 	// Sync-driven catalog ingestion (Slice 11): dispatch only after the sync

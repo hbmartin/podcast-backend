@@ -14,12 +14,14 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/hibiken/asynq"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/hbmartin/podcast-backend/db"
 	"github.com/hbmartin/podcast-backend/push"
+	"github.com/hbmartin/podcast-backend/tasks"
 )
 
 type digestStoreStub struct {
@@ -205,4 +207,30 @@ func TestAPNsEndpointOverrideRequiresE2EEnvironment(t *testing.T) {
 	production, sandbox = apnsEndpoints()
 	assert.Equal(t, push.DefaultEndpoint, production)
 	assert.Equal(t, push.SandboxEndpoint, sandbox)
+}
+
+func TestPushHooksStillQueueAfterShutdownStarts(t *testing.T) {
+	server, err := miniredis.Run()
+	require.NoError(t, err)
+	defer server.Close()
+	queueClient, err := tasks.NewQueueClient("redis://" + server.Addr())
+	require.NoError(t, err)
+	defer queueClient.Close()
+
+	ctx, shutdown := context.WithCancel(context.Background())
+	newEpisodes := newEpisodesHook(ctx, queueClient)
+	socialPush := socialPushHook(ctx, queueClient)
+	shutdown()
+	newEpisodes("podcast-1", []string{"episode-1"})
+	socialPush(7, 1, "ada", "Ada", nil)
+
+	inspector := asynq.NewInspector(asynq.RedisClientOpt{Addr: server.Addr()})
+	defer inspector.Close()
+	pending, err := inspector.ListPendingTasks(tasks.QueueDefault)
+	require.NoError(t, err)
+	queued := make([]string, 0, len(pending))
+	for _, task := range pending {
+		queued = append(queued, task.Type)
+	}
+	assert.ElementsMatch(t, []string{tasks.TypeNotifyNewEpisodes, tasks.TypeSocialPush}, queued)
 }
