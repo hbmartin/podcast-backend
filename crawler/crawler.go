@@ -125,7 +125,7 @@ func (c *Crawler) Crawl(ctx context.Context, podcast db.Podcast) error {
 		return c.recordFailure(ctx, podcast, fmt.Errorf("feed body exceeds %d bytes", maxFeedBodyBytes))
 	}
 
-	feed, err := gofeed.NewParser().Parse(bytes.NewReader(body))
+	feed, err := newFeedParser().Parse(bytes.NewReader(body))
 	if err != nil {
 		return c.recordFailure(ctx, podcast, err)
 	}
