@@ -4,8 +4,8 @@
 // real Postgres database: register -> login -> sync -> second-device
 // convergence -> catalog ingest via a fixture feed -> cache-host reads.
 //
-// Requirements: a reachable Postgres (set E2E_DB_CONNECTION_STRING) and the
-// go toolchain. Run via `make e2e`.
+// Requirements: a reachable Postgres (set E2E_DB_CONNECTION_STRING), a
+// reachable Redis (set QUEUE_REDIS_URL), and the go toolchain. Run via `make e2e`.
 package e2e
 
 import (
@@ -13,7 +13,9 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -68,9 +70,12 @@ const extraEpisodeItem = `    <item>
     </item>
 `
 
-// apnsKeyFile writes a throwaway EC P-256 key in Apple's .p8 layout so the
+// metricsToken unlocks the bearer-protected operations endpoints.
+const metricsToken = "e2e-metrics-token-e2e-metrics-token"
+
+// apnsKeyBase64 encodes a throwaway EC P-256 key in Apple's .p8 layout so the
 // server's APNs client can sign provider tokens against the fixture endpoint.
-func apnsKeyFile() (string, error) {
+func apnsKeyBase64() (string, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return "", err
@@ -79,8 +84,7 @@ func apnsKeyFile() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	path := filepath.Join(os.TempDir(), "podcast-backend-e2e-apns.p8")
-	return path, os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600)
+	return base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})), nil
 }
 
 func TestMain(m *testing.M) {
@@ -122,7 +126,7 @@ func TestMain(m *testing.M) {
 	}))
 	defer apnsServer.Close()
 
-	apnsKey, err := apnsKeyFile()
+	apnsKey, err := apnsKeyBase64()
 	if err != nil {
 		fmt.Println("apns key generation failed:", err)
 		os.Exit(1)
@@ -147,9 +151,10 @@ func TestMain(m *testing.M) {
 		// keep the auth rate limiter on its enabled code path without ever
 		// tripping during the suite's rapid-fire logins
 		"RATE_LIMIT_AUTH=1000",
-		// push notifications against the fixture APNs endpoint (queue off,
-		// so delivery runs in-process)
-		"APNS_KEY_FILE="+apnsKey,
+		// each test presents its own client address; see clientAddress
+		"TRUST_PROXY_HEADERS=true",
+		// push notifications against the fixture APNs endpoint
+		"APNS_KEY_BASE64="+apnsKey,
 		"APNS_KEY_ID=E2EKEY",
 		"APNS_TEAM_ID=E2ETEAM",
 		"APNS_TOPIC=com.example.e2e",
@@ -177,8 +182,9 @@ func e2eServerEnvironment(connString, port string, extra ...string) []string {
 	managed := map[string]struct{}{
 		"ENV": {}, "ALLOW_PRIVATE_FEED_URLS": {}, "WEB_PORT": {},
 		"DB_CONNECTION_STRING": {}, "AUTH_JWT_SECRET": {},
-		"ENABLE_TASK_QUEUE": {}, "ENABLE_SWAGGER": {}, "RATE_LIMIT_AUTH": {},
-		"APNS_KEY_FILE": {}, "APNS_KEY_ID": {}, "APNS_TEAM_ID": {},
+		"METRICS_TOKEN": {}, "RATE_LIMIT_AUTH": {}, "PROCESS_ROLE": {},
+		"TRUST_PROXY_HEADERS": {},
+		"APNS_KEY_BASE64":     {}, "APNS_KEY_ID": {}, "APNS_TEAM_ID": {},
 		"APNS_TOPIC": {}, "APNS_ENDPOINT": {},
 	}
 	env := make([]string, 0, len(os.Environ())+len(extra)+6)
@@ -193,8 +199,7 @@ func e2eServerEnvironment(connString, port string, extra ...string) []string {
 		"WEB_PORT="+port,
 		"DB_CONNECTION_STRING="+connString,
 		"AUTH_JWT_SECRET=e2e-secret-e2e-secret-e2e-secret-32",
-		"ENABLE_TASK_QUEUE=false",
-		"ENABLE_SWAGGER=false",
+		"METRICS_TOKEN="+metricsToken,
 	)
 	return append(env, extra...)
 }
@@ -209,7 +214,8 @@ func startDefaultFeedPolicyServer(t *testing.T) string {
 
 	server := exec.Command(e2eBinary)
 	server.Dir = ".."
-	server.Env = e2eServerEnvironment(os.Getenv("E2E_DB_CONNECTION_STRING"), port)
+	// web role: a second worker would compete for the main server's queue
+	server.Env = e2eServerEnvironment(os.Getenv("E2E_DB_CONNECTION_STRING"), port, "PROCESS_ROLE=web")
 	var logs bytes.Buffer
 	server.Stdout, server.Stderr = &logs, &logs
 	require.NoError(t, server.Start())
@@ -238,9 +244,19 @@ func artworkPNG() []byte {
 	return buf.Bytes()
 }
 
+// getOperations fetches a bearer-protected operations endpoint.
+func getOperations(url string) (*http.Response, error) {
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+metricsToken)
+	return http.DefaultClient.Do(req)
+}
+
 func waitForHealth(url string) bool {
 	for i := 0; i < 50; i++ {
-		resp, err := http.Get(url)
+		resp, err := getOperations(url)
 		if err == nil {
 			resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
@@ -250,6 +266,17 @@ func waitForHealth(url string) bool {
 		time.Sleep(200 * time.Millisecond)
 	}
 	return false
+}
+
+// suiteStart keeps client addresses distinct between runs that share a Redis.
+var suiteStart = time.Now().UnixNano()
+
+// clientAddress gives each test its own client IP. The credential endpoints
+// allow ten requests per minute per IP, which the suite as a whole exceeds;
+// separate clients keep the production limits in force while it runs.
+func clientAddress(t *testing.T) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s-%d", t.Name(), suiteStart)))
+	return net.IPv4(10, sum[0], sum[1], sum[2]).String()
 }
 
 // postProto sends a protobuf message and decodes the protobuf response.
@@ -262,6 +289,7 @@ func postProto(t *testing.T, path string, token string, req proto.Message, resp 
 	httpReq, err := http.NewRequest("POST", baseURL+path, bytes.NewReader(body))
 	require.NoError(t, err)
 	httpReq.Header.Set("Content-Type", "application/octet-stream")
+	httpReq.Header.Set("X-Forwarded-For", clientAddress(t))
 	if token != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -288,6 +316,7 @@ func postJSON(t *testing.T, path string, token string, req any, resp any) int {
 	httpReq, err := http.NewRequest("POST", baseURL+path, bytes.NewReader(body))
 	require.NoError(t, err)
 	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("X-Forwarded-For", clientAddress(t))
 	if token != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -309,7 +338,7 @@ func registerUser(t *testing.T, email string) (token string, uuid string) {
 
 	resp := &pb.RegisterResponse{}
 	status := postProto(t, "/user/register", "", &pb.RegisterRequest{
-		Email: email, Password: "e2e-password", Scope: "mobile",
+		Email: email, Password: "e2e-password", Scope: "mobile", Device: "e2e-device-register",
 	}, resp)
 	require.Equal(t, http.StatusOK, status)
 	require.True(t, resp.Success.GetValue())
@@ -321,7 +350,7 @@ func login(t *testing.T, email string) string {
 
 	resp := &pb.UserLoginResponse{}
 	status := postProto(t, "/user/login", "", &pb.UserLoginRequest{
-		Email: email, Password: "e2e-password", Scope: "mobile",
+		Email: email, Password: "e2e-password", Scope: "mobile", Device: "e2e-device-login",
 	}, resp)
 	require.Equal(t, http.StatusOK, status)
 	require.NotEmpty(t, resp.Token)
@@ -634,7 +663,7 @@ func TestAuthFailures(t *testing.T) {
 	email := fmt.Sprintf("auth-%d@e2e.test", time.Now().UnixNano())
 	registerUser(t, email)
 
-	body, _ := proto.Marshal(&pb.UserLoginRequest{Email: email, Password: "wrong"})
+	body, _ := proto.Marshal(&pb.UserLoginRequest{Email: email, Password: "wrong", Device: "e2e-device-login"})
 	resp, err := http.Post(baseURL+"/user/login", "application/octet-stream", bytes.NewReader(body))
 	require.NoError(t, err)
 	defer resp.Body.Close()
@@ -842,14 +871,15 @@ func TestDiscoverLayoutAndSources(t *testing.T) {
 func TestShareListAndLinks(t *testing.T) {
 	podcastUuid := ingestFixturePodcast(t)
 
-	// create a shared list
+	// create a shared list (authenticated)
+	token, _ := registerUser(t, fmt.Sprintf("share-%d@e2e.test", time.Now().UnixNano()))
 	var created struct {
 		Status string `json:"status"`
 		Result struct {
 			ShareURL string `json:"share_url"`
 		} `json:"result"`
 	}
-	status := postJSON(t, "/share/list", "", map[string]any{
+	status := postJSON(t, "/share/list", token, map[string]any{
 		"title":       "E2E Favorites",
 		"description": "from the e2e suite",
 		"podcasts":    []map[string]string{{"uuid": podcastUuid}},
@@ -894,8 +924,14 @@ func TestShareListAndLinks(t *testing.T) {
 // TestObservability covers the ops surface: /health dependency reporting,
 // Prometheus /metrics output, and the binary's -health container probe.
 func TestObservability(t *testing.T) {
-	// /health reports the DB dependency (queue is off in e2e)
-	resp, err := http.Get(baseURL + "/health")
+	// operations endpoints reject callers without the metrics token
+	unauthorized, err := http.Get(baseURL + "/health")
+	require.NoError(t, err)
+	unauthorized.Body.Close()
+	assert.Equal(t, http.StatusUnauthorized, unauthorized.StatusCode)
+
+	// /health reports every dependency
+	resp, err := getOperations(baseURL + "/health")
 	require.NoError(t, err)
 	var health struct {
 		Healthy      bool `json:"healthy"`
@@ -908,11 +944,15 @@ func TestObservability(t *testing.T) {
 	resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.True(t, health.Healthy)
-	require.Len(t, health.Dependencies, 1)
-	assert.Equal(t, "DB", health.Dependencies[0].Name)
+	names := make([]string, 0, len(health.Dependencies))
+	for _, dependency := range health.Dependencies {
+		names = append(names, dependency.Name)
+		assert.True(t, dependency.Healthy, dependency.Name)
+	}
+	assert.Equal(t, []string{"DB", "Schema", "Queue"}, names)
 
 	// /metrics serves Prometheus text including our HTTP histogram
-	resp, err = http.Get(baseURL + "/metrics")
+	resp, err = getOperations(baseURL + "/metrics")
 	require.NoError(t, err)
 	metricsBody, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
@@ -961,8 +1001,7 @@ func TestPushNotifications(t *testing.T) {
 	require.Equal(t, http.StatusOK, status)
 	require.Equal(t, "ok", refresh.Status)
 
-	// the feed publishes a new episode; force a re-crawl (synchronous, since
-	// the e2e server runs without the task queue)
+	// the feed publishes a new episode; force a re-crawl through the queue
 	includeExtraEpisode.Store(true)
 	t.Cleanup(func() { includeExtraEpisode.Store(false) })
 
@@ -973,7 +1012,7 @@ func TestPushNotifications(t *testing.T) {
 	require.Equal(t, http.StatusOK, status)
 	require.Equal(t, "ok", crawl.Status)
 
-	// delivery runs in a background goroutine; wait for it
+	// the crawl and the delivery are both queued tasks; wait for them
 	var got []apnsPush
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {

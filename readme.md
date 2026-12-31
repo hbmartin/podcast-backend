@@ -37,7 +37,7 @@ audio playback.
 
 ## Architecture
 
-- **Go 1.25**, stdlib `net/http` routing, [sqlc](https://sqlc.dev) + pgx/v5
+- **Go 1.26**, stdlib `net/http` routing, [sqlc](https://sqlc.dev) + pgx/v5
   over **PostgreSQL**, migrations run automatically at startup
   (golang-migrate).
 - **Auth**: bcrypt password hashing, server-minted HS256 access tokens
@@ -94,7 +94,7 @@ Configuration:
 | `APP_ATTEST_ALLOW_DEV` | `true` also accepts the development-environment attestation (`appattestdevelop`); production/TestFlight attest under production regardless. Default `false` |
 | `APP_ATTEST_MODE` | `log-only` or `required`; templates start at `log-only` |
 | `OBJECT_STORAGE_S3_URL`, `OBJECT_STORAGE_BUCKET`, `OBJECT_STORAGE_ACCESS_KEY_ID`, `OBJECT_STORAGE_SECRET_ACCESS_KEY` | complete set enables the private transcript/avatar object store |
-| `GOOGLE_VISION_CREDENTIALS_BASE64` | with object storage, enables avatar upload and nudity/racy SafeSearch filtering |
+| `GOOGLE_VISION_CREDENTIALS_BASE64` | base64-encoded service-account JSON key; with object storage, enables avatar upload and nudity/racy SafeSearch filtering |
 | `GEMINI_API_KEY` / `GEMINI_MODEL` | enables folder suggestions; the model defaults to the pinned application value |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | set to enable OpenTelemetry tracing (OTLP/HTTP export; standard `OTEL_*` vars respected, service name defaults to `podcast-backend`) |
 
@@ -120,8 +120,8 @@ make test    # unit tests (no network, no database needed)
 make lint    # go vet + staticcheck
 make proto   # regenerate protos/api from protos/api.proto (needs protoc)
 make sqlc    # regenerate db/ from db/queries.sql
-make e2e     # end-to-end suite, needs Postgres:
-             #   E2E_DB_CONNECTION_STRING=postgres://... make e2e
+make e2e     # end-to-end suite, needs an empty Postgres database and Redis:
+             #   E2E_DB_CONNECTION_STRING=postgres://... QUEUE_REDIS_URL=redis://... make e2e
 ```
 
 The e2e suite builds the real binary, runs migrations against your Postgres,

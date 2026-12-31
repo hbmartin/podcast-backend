@@ -185,3 +185,24 @@ func TestReleaseDigestLockDoesNotDeleteNewOwner(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "new-owner", owner)
 }
+
+func TestAPNsEndpointOverrideRequiresE2EEnvironment(t *testing.T) {
+	const fixture = "http://127.0.0.1:9999"
+	for _, env := range []string{"", "local", "production"} {
+		t.Setenv("ENV", env)
+		t.Setenv("APNS_ENDPOINT", fixture)
+		production, sandbox := apnsEndpoints()
+		assert.Equal(t, push.DefaultEndpoint, production, "ENV=%q", env)
+		assert.Equal(t, push.SandboxEndpoint, sandbox, "ENV=%q", env)
+	}
+
+	t.Setenv("ENV", "e2e")
+	production, sandbox := apnsEndpoints()
+	assert.Equal(t, fixture, production)
+	assert.Equal(t, fixture, sandbox)
+
+	t.Setenv("APNS_ENDPOINT", "")
+	production, sandbox = apnsEndpoints()
+	assert.Equal(t, push.DefaultEndpoint, production)
+	assert.Equal(t, push.SandboxEndpoint, sandbox)
+}

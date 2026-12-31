@@ -777,8 +777,8 @@ func TestSocialLists(t *testing.T) {
 // TestSocialPush walks the Slice-8 surface end-to-end: a social event lands
 // on the recipient's registered device via (mock) APNs with the category and
 // typed payload the iOS dispatcher keys on, and the per-type disabled bitmask
-// silences exactly its type. The e2e server runs queue-less, so sends ride
-// the direct goroutine path — assertions poll.
+// silences exactly its type. Sends are delivered by the queue worker, so
+// assertions poll.
 func TestSocialPush(t *testing.T) {
 	suffix := time.Now().UnixNano()
 	tokenA, _ := registerUser(t, fmt.Sprintf("push-a-%d@e2e.test", suffix))
