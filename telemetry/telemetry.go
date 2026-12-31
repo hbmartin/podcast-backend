@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -36,11 +37,11 @@ func Init(ctx context.Context) (shutdown func(context.Context) error, tracingEna
 		if exportErr != nil {
 			return noop, false, fmt.Errorf("telemetry: creating OTLP trace exporter: %w", exportErr)
 		}
-		provider := sdktrace.NewTracerProvider(
-			sdktrace.WithSampler(sdktrace.AlwaysSample()),
+		options := append(defaultSamplerOptions(),
 			sdktrace.WithBatcher(exporter, sdktrace.WithMaxQueueSize(2048), sdktrace.WithMaxExportBatchSize(256), sdktrace.WithExportTimeout(5*time.Second)),
 			sdktrace.WithResource(res),
 		)
+		provider := sdktrace.NewTracerProvider(options...)
 		otel.SetTracerProvider(provider)
 		shutdowns = append(shutdowns, provider.Shutdown)
 		tracingEnabled = true
@@ -66,4 +67,16 @@ func Init(ctx context.Context) (shutdown func(context.Context) error, tracingEna
 		}
 		return combined
 	}, tracingEnabled, nil
+}
+
+// defaultSamplerOptions samples every trace unless OTEL_TRACES_SAMPLER is set.
+// An explicit WithSampler overrides the sampler the SDK reads from the
+// environment, so it must be omitted for the operator's choice to apply. The
+// default stays AlwaysSample rather than the SDK's ParentBased one so an
+// inbound traceparent cannot turn tracing off.
+func defaultSamplerOptions() []sdktrace.TracerProviderOption {
+	if strings.TrimSpace(os.Getenv("OTEL_TRACES_SAMPLER")) != "" {
+		return nil
+	}
+	return []sdktrace.TracerProviderOption{sdktrace.WithSampler(sdktrace.AlwaysSample())}
 }

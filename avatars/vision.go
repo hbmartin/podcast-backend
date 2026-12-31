@@ -21,7 +21,7 @@ func NewVisionScanner(ctx context.Context, credentialsBase64 string) (*VisionSca
 	if err != nil {
 		return nil, fmt.Errorf("decode Google Vision credentials: %w", err)
 	}
-	client, err := vision.NewImageAnnotatorClient(ctx, option.WithCredentialsJSON(credentials))
+	client, err := vision.NewImageAnnotatorClient(ctx, option.WithAuthCredentialsJSON(option.ServiceAccount, credentials))
 	if err != nil {
 		return nil, fmt.Errorf("create Google Vision client: %w", err)
 	}

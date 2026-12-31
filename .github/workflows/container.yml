@@ -47,7 +47,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: 1.25.12
+          go-version: 1.26.12
           cache: true
       - run: go mod download
       - run: scripts/check-no-tracked-binaries.sh
@@ -134,9 +134,7 @@ jobs:
         name: Compute immutable calendar version
         shell: bash
         run: |
-          month="$(date -u +%Y.%m)"
-          echo "month=${month}" >> "$GITHUB_OUTPUT"
-          echo "version=${month}.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "version=$(date -u +%Y.%m).${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
@@ -150,7 +148,13 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          tags="$(crane ls "${IMAGE}")"
+          # The first publish creates the package, so an unknown name means there
+          # is nothing to overwrite. Any other registry error still fails closed.
+          if ! tags="$(crane ls "${IMAGE}" 2>"$RUNNER_TEMP/crane-error.txt")"; then
+            cat "$RUNNER_TEMP/crane-error.txt" >&2
+            grep -F -q "NAME_UNKNOWN" "$RUNNER_TEMP/crane-error.txt" || exit 1
+            tags=""
+          fi
           if grep -F -x -q "$VERSION" <<<"$tags"; then
             echo "::error::${IMAGE}:${VERSION} already exists; immutable versions are never overwritten (re-runs must not republish)"
             exit 1
@@ -162,8 +166,7 @@ jobs:
           tags: |
             type=raw,value=${{ steps.version.outputs.version }}
             type=raw,value=sha-${{ github.sha }}
-            type=raw,value=${{ steps.version.outputs.month }}
-            type=raw,value=latest
+          flavor: latest=false
           labels: |
             org.opencontainers.image.version=${{ steps.version.outputs.version }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -206,3 +209,29 @@ jobs:
           subject-digest: ${{ steps.build.outputs.digest }}
           sbom-path: sbom.spdx.json
           push-to-registry: true
+
+  # Builds overlap and can finish out of order, so point the moving tags at the
+  # newest published versions rather than at the image this run built. A waiting
+  # job can be replaced by a newer one, so each run updates every month's tag.
+  move-tags:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    concurrency:
+      group: container-move-tags
+    steps:
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: imjasonh/setup-crane@31b88efe9de28ae0ffa220711af4b60be9435f6e # v0.4
+      - name: Point the latest and month tags at the newest version
+        run: |
+          set -euo pipefail
+          versions="$(crane ls "${IMAGE}" | grep -E '^[0-9]{4}\.[0-9]{2}\.[0-9]+$' | sort -t. -k1,1n -k2,2n -k3,3n)"
+          crane tag "${IMAGE}:$(tail -n 1 <<<"$versions")" latest
+          for month in $(cut -d. -f1,2 <<<"$versions" | uniq); do
+            crane tag "${IMAGE}:$(grep "^${month}\." <<<"$versions" | tail -n 1)" "$month"
+          done

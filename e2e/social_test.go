@@ -14,10 +14,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hibiken/asynq"
 	"github.com/jackc/pgx/v5"
 
 	"github.com/hbmartin/podcast-backend/crawler"
 	pb "github.com/hbmartin/podcast-backend/protos/api"
+	"github.com/hbmartin/podcast-backend/tasks"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -777,8 +779,8 @@ func TestSocialLists(t *testing.T) {
 // TestSocialPush walks the Slice-8 surface end-to-end: a social event lands
 // on the recipient's registered device via (mock) APNs with the category and
 // typed payload the iOS dispatcher keys on, and the per-type disabled bitmask
-// silences exactly its type. The e2e server runs queue-less, so sends ride
-// the direct goroutine path — assertions poll.
+// silences exactly its type. Sends are delivered by the queue worker, so
+// assertions poll.
 func TestSocialPush(t *testing.T) {
 	suffix := time.Now().UnixNano()
 	tokenA, _ := registerUser(t, fmt.Sprintf("push-a-%d@e2e.test", suffix))
@@ -1474,4 +1476,43 @@ func TestEpisodeAliasBridge(t *testing.T) {
 	status = postProto(t, "/episode/reactions", tokenA, &pb.EpisodeReactionsRequest{EpisodeUuid: catalogUUID}, reactions)
 	require.Equal(t, http.StatusOK, status)
 	require.NotEmpty(t, reactions.Counts, "device-keyed reaction must be catalog-readable")
+}
+
+// TestEpisodeAliasBackfill covers episodes ingested before aliases existed
+// (ADR-0015): the queued maintenance task must find the ones without an alias
+// and derive it, leaving the rest alone.
+func TestEpisodeAliasBackfill(t *testing.T) {
+	ctx := context.Background()
+	podcastUUID := ingestFixturePodcast(t)
+	catalogUUID := episodesOfPodcast(t, podcastUUID)[0]
+
+	conn, err := pgx.Connect(ctx, os.Getenv("E2E_DB_CONNECTION_STRING"))
+	require.NoError(t, err)
+	defer conn.Close(ctx)
+
+	var want string
+	require.NoError(t, conn.QueryRow(ctx,
+		"DELETE FROM episode_aliases WHERE catalog_uuid = $1 RETURNING device_uuid", catalogUUID).Scan(&want))
+	var untouched int
+	require.NoError(t, conn.QueryRow(ctx, "SELECT count(*) FROM episode_aliases").Scan(&untouched))
+
+	// Enqueued without the production task id, which the queue retains (and so
+	// rejects as a duplicate) once any server in the suite has used it.
+	redisOptions, err := asynq.ParseRedisURI(os.Getenv("QUEUE_REDIS_URL"))
+	require.NoError(t, err)
+	queue := asynq.NewClient(redisOptions)
+	defer queue.Close()
+	_, err = queue.Enqueue(asynq.NewTask(tasks.TypeAliasBackfill, nil))
+	require.NoError(t, err)
+
+	var got string
+	require.Eventually(t, func() bool {
+		return conn.QueryRow(ctx,
+			"SELECT device_uuid FROM episode_aliases WHERE catalog_uuid = $1", catalogUUID).Scan(&got) == nil
+	}, 10*time.Second, 100*time.Millisecond, "the backfill must restore the missing alias")
+	assert.Equal(t, want, got)
+
+	var total int
+	require.NoError(t, conn.QueryRow(ctx, "SELECT count(*) FROM episode_aliases").Scan(&total))
+	assert.Equal(t, untouched+1, total, "only the missing alias is added")
 }
