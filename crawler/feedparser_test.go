@@ -33,6 +33,8 @@ func TestCrawlFallsBackWhenPrimaryDateIsUnreadable(t *testing.T) {
 		{"atom updated", atomFeed(`<published>unknown</published><updated>2026-12-01T12:00:00Z</updated>`), &fallback},
 		{"rss readable date wins", rssFeed(`<pubDate>Fri, 02 Jan 2026 15:04:05 GMT</pubDate><dc:date>2026-12-01T12:00:00Z</dc:date>`), &primary},
 		{"atom readable date wins", atomFeed(`<published>2026-01-02T15:04:05Z</published><updated>2026-12-01T12:00:00Z</updated>`), &primary},
+		{"rss date before an empty one", rssFeed(`<pubDate>Fri, 02 Jan 2026 15:04:05 GMT</pubDate><pubDate/>`), &primary},
+		{"rss date before an empty one beats dc:date", rssFeed(`<pubDate>Fri, 02 Jan 2026 15:04:05 GMT</pubDate><pubDate/><dc:date>2026-12-01T12:00:00Z</dc:date>`), &primary},
 		{"no readable date", rssFeed(`<pubDate>unknown</pubDate>`), nil},
 	}
 	for _, tt := range tests {
