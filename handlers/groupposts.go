@@ -102,10 +102,10 @@ func (h Handlers) PostGroupPostSubmit(w http.ResponseWriter, r *http.Request) {
 	if parentAuthor != nil && !h.mutedBy(r, *parentAuthor, user.ID) {
 		// Replies ride the existing reply notification machinery (type 5),
 		// with group payload keys for the deep link.
-		h.notifySocial(*parentAuthor, push.SocialPushCommentReply, profile.Handle, profile.DisplayName, groupData)
+		h.notifySocial(r.Context(), *parentAuthor, push.SocialPushCommentReply, profile.Handle, profile.DisplayName, groupData)
 	}
 	if req.ParentId == 0 {
-		h.dispatchGroupPostFanout(tasks.GroupPostFanoutPayload{
+		h.dispatchGroupPostFanout(r.Context(), tasks.GroupPostFanoutPayload{
 			GroupID: req.GroupId, PostID: inserted.ID, ActorUserID: user.ID,
 			ActorHandle: profile.Handle, ActorDisplayName: profile.DisplayName,
 		})
@@ -123,9 +123,12 @@ func (h Handlers) PostGroupPostSubmit(w http.ResponseWriter, r *http.Request) {
 
 var directGroupFanoutSem = make(chan struct{}, 4)
 
-func (h Handlers) dispatchGroupPostFanout(payload tasks.GroupPostFanoutPayload) {
+func (h Handlers) dispatchGroupPostFanout(ctx context.Context, payload tasks.GroupPostFanoutPayload) {
+	// The post is already saved, so members are notified even if its author
+	// disconnects.
+	ctx = context.WithoutCancel(ctx)
 	if h.Queue != nil {
-		if err := h.Queue.EnqueueGroupPostFanout(context.Background(), payload); err != nil {
+		if err := h.Queue.EnqueueGroupPostFanout(ctx, payload); err != nil {
 			slog.Warn("group post fanout enqueue failed", "post_id", payload.PostID, "error", err)
 		}
 		return
@@ -140,7 +143,7 @@ func (h Handlers) dispatchGroupPostFanout(payload tasks.GroupPostFanoutPayload) 
 	// nosemgrep: go.request-loop-unbounded-goroutine -- fallback is globally bounded by directGroupFanoutSem.
 	go func() {
 		defer func() { <-directGroupFanoutSem }()
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		ctx, cancel := context.WithTimeout(ctx, time.Minute)
 		defer cancel()
 		targets, err := h.Queries.GetGroupNotifyTargets(ctx, db.GetGroupNotifyTargetsParams{
 			GroupID: payload.GroupID, UserID: payload.ActorUserID,
@@ -154,7 +157,7 @@ func (h Handlers) dispatchGroupPostFanout(payload tasks.GroupPostFanoutPayload) 
 			"post_id":  strconv.FormatInt(payload.PostID, 10),
 		}
 		for _, target := range targets {
-			h.notifySocial(target, push.SocialPushGroupPost,
+			h.notifySocial(ctx, target, push.SocialPushGroupPost,
 				payload.ActorHandle, payload.ActorDisplayName, data)
 		}
 	}()

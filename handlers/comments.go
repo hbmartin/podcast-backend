@@ -180,7 +180,7 @@ func (h Handlers) PostCommentSubmit(w http.ResponseWriter, r *http.Request) {
 			if parent.RootID != nil {
 				focusID = *parent.RootID
 			}
-			h.notifySocial(*parent.UserID, push.SocialPushCommentReply,
+			h.notifySocial(r.Context(), *parent.UserID, push.SocialPushCommentReply,
 				profile.Handle, profile.DisplayName,
 				map[string]string{
 					"episode_uuid": req.EpisodeUuid,

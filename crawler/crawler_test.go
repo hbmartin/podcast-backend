@@ -319,7 +319,7 @@ func TestCrawlNotifiesNewEpisodes(t *testing.T) {
 	var notifiedPodcast string
 	var notifiedEpisodes []string
 	calls := 0
-	c := &Crawler{DB: store, Fetcher: fetcher, OnNewEpisodes: func(podcastUuid string, episodeUuids []string) {
+	c := &Crawler{DB: store, Fetcher: fetcher, OnNewEpisodes: func(_ context.Context, podcastUuid string, episodeUuids []string) {
 		calls++
 		notifiedPodcast = podcastUuid
 		notifiedEpisodes = episodeUuids

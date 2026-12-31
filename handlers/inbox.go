@@ -122,7 +122,7 @@ func (h Handlers) PostShareSend(w http.ResponseWriter, r *http.Request) {
 	if req.EpisodeUuid == "" {
 		pushData["podcast_only"] = "1"
 	}
-	h.notifySocial(recipientProfile.UserID, push.SocialPushSharedItem,
+	h.notifySocial(r.Context(), recipientProfile.UserID, push.SocialPushSharedItem,
 		senderProfile.Handle, senderProfile.DisplayName, pushData)
 	writeProto(w, http.StatusOK, &pb.SocialAck{Success: true})
 }

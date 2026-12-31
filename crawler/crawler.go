@@ -15,9 +15,12 @@ import (
 	"github.com/hbmartin/podcast-backend/db"
 	"github.com/hbmartin/podcast-backend/errs"
 	"github.com/hbmartin/podcast-backend/metrics"
+	"github.com/hbmartin/podcast-backend/telemetry"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/mmcdole/gofeed"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Refresh cadence: feeds with at least one subscriber are re-crawled hourly,
@@ -41,7 +44,7 @@ type Crawler struct {
 	// OnNewEpisodes, when set, is called after a successful crawl that found
 	// episodes published after the podcast's previous latest (newest first).
 	// The first crawl of a feed never fires it (everything would be "new").
-	OnNewEpisodes func(podcastUuid string, episodeUuids []string)
+	OnNewEpisodes func(ctx context.Context, podcastUuid string, episodeUuids []string)
 
 	// OnNewPersonAppearance fires once per person newly credited on a FRESH
 	// episode (Highlights B2): the person-follow push fan-out hook.
@@ -94,6 +97,12 @@ func (c *Crawler) EnsurePodcast(ctx context.Context, feedURL string) (db.Podcast
 // Crawl fetches and ingests one podcast feed. A conditional-GET 304 only
 // reschedules; parse or fetch failures record the error and back off.
 func (c *Crawler) Crawl(ctx context.Context, podcast db.Podcast) error {
+	return telemetry.TraceWork(ctx, "crawl podcast", func(ctx context.Context) error {
+		return c.crawl(ctx, podcast)
+	}, trace.WithAttributes(attribute.String("podcast.uuid", podcast.Uuid)))
+}
+
+func (c *Crawler) crawl(ctx context.Context, podcast db.Podcast) error {
 	const op errs.Op = "crawler/Crawler.Crawl"
 
 	result, err := c.Fetcher.Fetch(ctx, podcast.FeedUrl, podcast.FeedEtag, podcast.FeedLastModified)
@@ -135,6 +144,10 @@ func (c *Crawler) Crawl(ctx context.Context, podcast db.Podcast) error {
 	var latestPublished *time.Time
 	var fresh []db.UpsertEpisodeParams
 
+	// One span covers all episodes: a feed can have thousands, each with several
+	// near-identical queries.
+	storeCtx, storeSpan := telemetry.StartWork(ctx, "store episodes", 0)
+	defer storeSpan.End()
 	count := 0
 	for _, item := range feed.Items {
 		if count >= maxEpisodesPerCrawl {
@@ -147,14 +160,14 @@ func (c *Crawler) Crawl(ctx context.Context, podcast db.Podcast) error {
 		}
 		count++
 
-		if err := c.DB.UpsertEpisode(ctx, episode); err != nil {
+		if err := c.DB.UpsertEpisode(storeCtx, episode); err != nil {
 			return errs.E(op, errs.Database, err)
 		}
 
 		// The device-scheme alias (ADR-0015): both uuid schemes derive from
 		// the same stored key, so the bridge is written at ingest for free.
 		if deviceUuid := DeviceEpisodeUUID(episode.Guid); deviceUuid != "" && deviceUuid != episode.Uuid {
-			if err := c.DB.UpsertEpisodeAlias(ctx, db.UpsertEpisodeAliasParams{
+			if err := c.DB.UpsertEpisodeAlias(storeCtx, db.UpsertEpisodeAliasParams{
 				DeviceUuid: deviceUuid, CatalogUuid: episode.Uuid,
 			}); err != nil {
 				return errs.E(op, errs.Database, err)
@@ -176,7 +189,7 @@ func (c *Crawler) Crawl(ctx context.Context, podcast db.Podcast) error {
 		// Person index (Highlights B2): resolve credited persons on every
 		// ingested item; push fan-out only for genuinely fresh episodes.
 		if credited := itemPersons(item); len(credited) > 0 {
-			newAppearances, personErr := IngestPersons(ctx, c.DB, podcast.Uuid, episode.Uuid, credited)
+			newAppearances, personErr := IngestPersons(storeCtx, c.DB, podcast.Uuid, episode.Uuid, credited)
 			if personErr != nil {
 				// Person search and follow notifications are auxiliary catalog
 				// features. Do not leave the podcast perpetually due after its
@@ -191,6 +204,8 @@ func (c *Crawler) Crawl(ctx context.Context, podcast db.Podcast) error {
 			}
 		}
 	}
+	storeSpan.SetAttributes(attribute.Int("podcast.episode_count", count))
+	storeSpan.End()
 
 	err = c.DB.UpdatePodcastCrawlSuccess(ctx, db.UpdatePodcastCrawlSuccessParams{
 		ID:                     podcast.ID,
@@ -224,7 +239,7 @@ func (c *Crawler) Crawl(ctx context.Context, podcast db.Podcast) error {
 		for i, episode := range fresh {
 			uuids[i] = episode.Uuid
 		}
-		c.OnNewEpisodes(podcast.Uuid, uuids)
+		c.OnNewEpisodes(ctx, podcast.Uuid, uuids)
 	}
 	return nil
 }

@@ -124,7 +124,7 @@ func (h Handlers) PostFollow(w http.ResponseWriter, r *http.Request) {
 	// Only a NEW row notifies: idempotent re-follows must not re-push, and
 	// the target's mute suppresses the push outright (QA findings).
 	if inserted > 0 && !h.mutedBy(r, target.UserID, user.ID) {
-		h.notifySocial(target.UserID, pushType, profile.Handle, profile.DisplayName, nil)
+		h.notifySocial(r.Context(), target.UserID, pushType, profile.Handle, profile.DisplayName, nil)
 	}
 	writeProto(w, http.StatusOK, &pb.FollowResponse{State: state})
 }
@@ -290,7 +290,7 @@ func (h Handlers) PostFollowApprove(w http.ResponseWriter, r *http.Request) {
 	// Only a real pending→active transition notifies — approving a
 	// nonexistent request must never manufacture a push (QA finding).
 	if req.Accept && affected > 0 {
-		h.notifySocial(requester.UserID, push.SocialPushFollowApproved, profile.Handle, profile.DisplayName, nil)
+		h.notifySocial(r.Context(), requester.UserID, push.SocialPushFollowApproved, profile.Handle, profile.DisplayName, nil)
 	}
 	writeProto(w, http.StatusOK, &pb.SocialAck{Success: true})
 }

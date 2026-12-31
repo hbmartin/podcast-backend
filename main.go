@@ -440,7 +440,12 @@ func initDB(ctx context.Context, configValues *config.Configuration, migrate boo
 		}
 	}
 
-	conn, err := pgxpool.New(ctx, configValues.WebServerConfig.ConnectionString)
+	poolConfig, err := pgxpool.ParseConfig(configValues.WebServerConfig.ConnectionString)
+	if err != nil {
+		return nil, nil, err
+	}
+	poolConfig.ConnConfig.Tracer = telemetry.DBTracer{}
+	conn, err := pgxpool.NewWithConfig(ctx, poolConfig)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -458,9 +463,10 @@ func startWebServer(querier db.Store, queueClient *tasks.QueueClient, redisClien
 
 	router := setupRouter(querier, queueClient, redisClient, feedCrawler, searcher, queuePing, schemaPing)
 	if tracingEnabled {
-		// Keep the span name constant; otelhttp records the matched http.route
-		// after ServeMux returns without putting concrete identifiers in names.
-		router = otelhttp.NewHandler(router, "podcast-backend")
+		// otelhttp names each span after the matched route once ServeMux
+		// returns, which keeps concrete identifiers out of names. LimitCalls
+		// stays outside: it copies the request, which would hide the route.
+		router = telemetry.LimitCalls(otelhttp.NewHandler(router, "podcast-backend"))
 	}
 	router = middlewares.CanonicalHost(configValues.WebServerConfig.PublicBaseURL, router)
 
@@ -864,26 +870,24 @@ func healthProbeClient(certFile string) (*http.Client, error) {
 
 // newEpisodesHook queues push delivery for newly crawled episodes. Crawls still
 // running when shutdown starts are allowed to finish, and their episodes are
-// only announced once, so the shutdown signal on ctx must not stop the enqueue.
-func newEpisodesHook(ctx context.Context, queueClient *tasks.QueueClient) func(podcastUuid string, episodeUuids []string) {
-	ctx = context.WithoutCancel(ctx)
-	return func(podcastUuid string, episodeUuids []string) {
-		if err := queueClient.EnqueueNotifyNewEpisodes(ctx, podcastUuid, episodeUuids); err != nil {
+// only announced once, so a canceled crawl must not stop the enqueue.
+func newEpisodesHook(queueClient *tasks.QueueClient) func(ctx context.Context, podcastUuid string, episodeUuids []string) {
+	return func(ctx context.Context, podcastUuid string, episodeUuids []string) {
+		if err := queueClient.EnqueueNotifyNewEpisodes(context.WithoutCancel(ctx), podcastUuid, episodeUuids); err != nil {
 			slog.Warn("Unable to enqueue push delivery", "podcast", podcastUuid, "error", err)
 		}
 	}
 }
 
-// socialPushHook queues social pushes. Like newEpisodesHook, it ignores the
-// shutdown signal so requests that finish during shutdown still notify people.
-func socialPushHook(ctx context.Context, queueClient *tasks.QueueClient) func(targetUserID int64, pushType int, actorHandle, actorDisplayName string, data map[string]string) {
-	ctx = context.WithoutCancel(ctx)
-	return func(targetUserID int64, pushType int, actorHandle, actorDisplayName string, data map[string]string) {
+// socialPushHook queues social pushes. Like newEpisodesHook, it ignores
+// cancellation, so people are still notified when the client disconnects.
+func socialPushHook(queueClient *tasks.QueueClient) handlers.SocialPushFunc {
+	return func(ctx context.Context, targetUserID int64, pushType int, actorHandle, actorDisplayName string, data map[string]string) {
 		payload := tasks.SocialPushPayload{
 			TargetUserID: targetUserID, PushType: pushType,
 			ActorHandle: actorHandle, ActorDisplayName: actorDisplayName, Data: data,
 		}
-		if err := queueClient.EnqueueSocialPush(ctx, payload); err != nil {
+		if err := queueClient.EnqueueSocialPush(context.WithoutCancel(ctx), payload); err != nil {
 			slog.Warn("social push enqueue failed", "err", err)
 		}
 	}
@@ -947,6 +951,7 @@ func main() {
 		log.Fatal(err)
 	}
 	queueRedis := redis.NewClient(redisOptions)
+	queueRedis.AddHook(telemetry.RedisHook{})
 	defer queueRedis.Close()
 	pingCtx, pingCancel := context.WithTimeout(ctx, 5*time.Second)
 	if err := queueRedis.Ping(pingCtx).Err(); err != nil {
@@ -1016,7 +1021,7 @@ func main() {
 	}
 
 	if notifier != nil {
-		feedCrawler.OnNewEpisodes = newEpisodesHook(ctx, queueClient)
+		feedCrawler.OnNewEpisodes = newEpisodesHook(queueClient)
 		// Person follows (Highlights B2): direct best-effort fan-out — the
 		// follower set is tiny compared to podcast push targets, and a lost
 		// notification on restart is acceptable for this personally-scoped alert.
@@ -1029,7 +1034,7 @@ func main() {
 	// Wire the social push seam: through the queue when available so sends
 	// survive restarts, else a direct best-effort goroutine.
 	if notifier != nil {
-		socialPushSeam = socialPushHook(ctx, queueClient)
+		socialPushSeam = socialPushHook(queueClient)
 	}
 
 	// Sync-driven catalog ingestion (Slice 11): dispatch only after the sync

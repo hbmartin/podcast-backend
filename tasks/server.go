@@ -26,6 +26,7 @@ import (
 	"github.com/hbmartin/podcast-backend/errs"
 	"github.com/hbmartin/podcast-backend/objectstore"
 	"github.com/hbmartin/podcast-backend/push"
+	"github.com/hbmartin/podcast-backend/telemetry"
 	"github.com/hbmartin/podcast-backend/transcripts"
 	"golang.org/x/text/language"
 )
@@ -64,6 +65,7 @@ func NewWorkerServer(cfg *config.Configuration, store db.Store, feedCrawler *cra
 		return nil, fmt.Errorf("parse queue Redis URL: %w", err)
 	}
 	worker := &WorkerServer{srv: srv, db: store, crawler: feedCrawler, notifier: notifier, redis: redis.NewClient(goRedisOpt)}
+	worker.redis.AddHook(telemetry.RedisHook{})
 	if cfg.ObjectStorageConfig.Enabled {
 		worker.objects, err = objectstore.NewS3Store(context.Background(), cfg.ObjectStorageConfig.EndpointURL,
 			cfg.ObjectStorageConfig.Bucket, cfg.ObjectStorageConfig.AccessKeyID,
@@ -79,6 +81,7 @@ func NewWorkerServer(cfg *config.Configuration, store db.Store, feedCrawler *cra
 // called. It blocks, so it is typically run in a goroutine.
 func (w *WorkerServer) Start() error {
 	mux := asynq.NewServeMux()
+	mux.Use(traceTask)
 
 	mux.HandleFunc(TypePodcastRefresh, w.HandlePodcastRefreshTask)
 	mux.HandleFunc(TypeOpmlImport, w.HandleOpmlImportTask)

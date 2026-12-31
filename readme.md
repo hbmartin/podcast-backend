@@ -106,6 +106,14 @@ wired as the image's role-aware `HEALTHCHECK`. Tracing samples 100% by default â
 `OTEL_TRACES_SAMPLER`/`OTEL_TRACES_SAMPLER_ARG` (e.g. `traceidratio` / `0.1`)
 for high-traffic deployments.
 
+Each trace covers a request or background task with its Postgres queries, Redis
+commands and feed fetches, and a task joins the trace of the request that queued
+it. At most 100 of these calls are recorded per request, task or crawl; past
+that, the surrounding span has `podcast_backend.calls_truncated`. Storing a
+feed's episodes is recorded as one span without its queries. Query arguments,
+Redis keys, feed URLs (only the host) and error details that can quote them are
+left out. APNs, object storage and other outbound requests are not traced.
+
 ### Pointing the iOS client at this server
 
 Inject the custom root origin through the iOS xcconfig/Info.plist. The client

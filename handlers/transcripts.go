@@ -230,7 +230,7 @@ func (h Handlers) PostTranscriptSighting(w http.ResponseWriter, r *http.Request)
 	}
 
 	metrics.TranscriptSightings.WithLabelValues("accepted").Inc()
-	h.scheduleSightingFetch(id)
+	h.scheduleSightingFetch(r.Context(), id)
 	w.WriteHeader(http.StatusAccepted)
 }
 
@@ -241,9 +241,9 @@ func (h Handlers) PostTranscriptSighting(w http.ResponseWriter, r *http.Request)
 // task queue is disabled, so a burst cannot exhaust goroutines/DB connections.
 var directFetchSem = make(chan struct{}, 8)
 
-func (h Handlers) scheduleSightingFetch(sightingID int64) {
+func (h Handlers) scheduleSightingFetch(ctx context.Context, sightingID int64) {
 	if h.Queue != nil {
-		if err := h.Queue.EnqueueSightingFetch(context.Background(), sightingID); err == nil {
+		if err := h.Queue.EnqueueSightingFetch(context.WithoutCancel(ctx), sightingID); err == nil {
 			return
 		}
 	}
