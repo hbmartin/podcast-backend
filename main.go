@@ -644,6 +644,17 @@ func composeDigestBody(ctx context.Context, querier db.Store, userID int64) stri
 	return strings.Join(parts, " · ")
 }
 
+// apnsEndpoints returns the production and sandbox APNs hosts. The e2e suite
+// points both at a local fixture through APNS_ENDPOINT; like
+// ALLOW_PRIVATE_FEED_URLS it is honored only when ENV=e2e, so a deployment can
+// never redirect push traffic.
+func apnsEndpoints() (production, sandbox string) {
+	if endpoint := os.Getenv("APNS_ENDPOINT"); endpoint != "" && os.Getenv("ENV") == "e2e" {
+		return endpoint, endpoint
+	}
+	return push.DefaultEndpoint, push.SandboxEndpoint
+}
+
 // backfillEpisodeAliases derives device-scheme aliases for catalog episodes
 // that still lack one (ADR-0015). Runs at startup in the background; keyset
 // batches keep memory flat and let a later startup resume partial work.
@@ -936,12 +947,13 @@ func main() {
 	var notifier *push.Notifier
 	if configValues.PushConfig.Enabled {
 		slog.Info("Init APNs push...")
+		productionEndpoint, sandboxEndpoint := apnsEndpoints()
 		productionSender, err := push.NewClientFromBase64(
 			configValues.PushConfig.KeyBase64,
 			configValues.PushConfig.KeyID,
 			configValues.PushConfig.TeamID,
 			configValues.PushConfig.Topic,
-			push.DefaultEndpoint,
+			productionEndpoint,
 		)
 		if err != nil {
 			log.Fatal(err)
@@ -951,7 +963,7 @@ func main() {
 			configValues.PushConfig.KeyID,
 			configValues.PushConfig.TeamID,
 			configValues.PushConfig.Topic,
-			push.SandboxEndpoint,
+			sandboxEndpoint,
 		)
 		if err != nil {
 			log.Fatal(err)

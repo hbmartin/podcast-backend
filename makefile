@@ -81,7 +81,7 @@ sqlc: ## Regenerate database code from db/queries.sql
 	go install github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1
 	$(GOHOME)sqlc generate
 
-e2e: ## Run the end-to-end suite (needs Postgres; see readme)
+e2e: ## Run the end-to-end suite (needs Postgres and Redis; see readme)
 	go test -tags e2e -count=1 -v ./e2e
 
 ## Lint:
