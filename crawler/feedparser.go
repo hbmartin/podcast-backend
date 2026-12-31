@@ -1,6 +1,8 @@
 package crawler
 
 import (
+	"time"
+
 	"github.com/mmcdole/gofeed"
 	"github.com/mmcdole/gofeed/atom"
 	"github.com/mmcdole/gofeed/rss"
@@ -24,6 +26,10 @@ func (t *rssTranslator) Translate(feed any) (*gofeed.Feed, error) {
 		for _, item := range parsed.Items {
 			if item.PubDateParsed == nil {
 				item.PubDate = ""
+			} else if item.PubDate == "" {
+				// An empty duplicate pubDate clears the text but not the date
+				// parsed from the first one. gofeed ignores a date without text.
+				item.PubDate = item.PubDateParsed.Format(time.RFC1123Z)
 			}
 		}
 	}
