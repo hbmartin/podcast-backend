@@ -90,7 +90,7 @@ func (s *storeStub) GetPodcastByFeedURL(ctx context.Context, feedURL string) (db
 func TestEnqueueWithoutClientReturnsInternalError(t *testing.T) {
 	var qc *QueueClient
 
-	err := qc.Enqueue(context.Background(), asynq.NewTask(TypePodcastRefresh, nil))
+	err := qc.Enqueue(context.Background(), TypePodcastRefresh, nil)
 
 	assert.NotNil(t, err)
 	assert.True(t, errs.KindIs(err, errs.Internal))

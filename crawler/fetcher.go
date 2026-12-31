@@ -10,6 +10,11 @@ import (
 	"net/netip"
 	"net/url"
 	"time"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
+	"github.com/hbmartin/podcast-backend/telemetry"
 )
 
 // FetchResult is one conditional GET of a feed.
@@ -199,6 +204,47 @@ func safeFeedDialContext(resolver ipResolver, dialer contextDialer, allowPrivate
 }
 
 func (f *HTTPFetcher) Fetch(ctx context.Context, rawURL string, etag string, lastModified string) (*FetchResult, error) {
+	ctx, span := telemetry.StartCall(ctx, "fetch feed", trace.WithSpanKind(trace.SpanKindClient))
+	result, err := f.fetch(ctx, span, rawURL, etag, lastModified)
+	if err != nil || result.Body == nil {
+		telemetry.End(span, err)
+		return result, err
+	}
+	result.Body = &tracedBody{ReadCloser: result.Body, span: span}
+	return result, nil
+}
+
+// tracedBody ends the fetch span when the feed has been read, so that a slow
+// download counts as part of the fetch.
+type tracedBody struct {
+	io.ReadCloser
+	span trace.Span
+	size int64
+}
+
+func (b *tracedBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.size += int64(n)
+	if errors.Is(err, io.EOF) {
+		b.end(nil)
+	} else if err != nil {
+		b.end(err)
+	}
+	return n, err
+}
+
+func (b *tracedBody) Close() error {
+	b.end(nil)
+	return b.ReadCloser.Close()
+}
+
+// end only has an effect the first time: a finished span ignores changes.
+func (b *tracedBody) end(err error) {
+	b.span.SetAttributes(attribute.Int64("feed.size_bytes", b.size))
+	telemetry.End(b.span, err)
+}
+
+func (f *HTTPFetcher) fetch(ctx context.Context, span trace.Span, rawURL string, etag string, lastModified string) (*FetchResult, error) {
 	if err := validateFeedURL(rawURL, f.AllowPrivateNetworks); err != nil {
 		return nil, err
 	}
@@ -206,6 +252,9 @@ func (f *HTTPFetcher) Fetch(ctx context.Context, rawURL string, etag string, las
 	if err != nil {
 		return nil, err
 	}
+	// Only the host is recorded. Private feeds keep an access token in the rest
+	// of the URL.
+	span.SetAttributes(attribute.String("server.address", req.URL.Hostname()))
 	req.Header.Set("User-Agent", f.UserAgent)
 	if etag != "" {
 		req.Header.Set("If-None-Match", etag)
@@ -218,6 +267,7 @@ func (f *HTTPFetcher) Fetch(ctx context.Context, rawURL string, etag string, las
 	if err != nil {
 		return nil, err
 	}
+	span.SetAttributes(attribute.Int("http.response.status_code", resp.StatusCode))
 
 	if resp.StatusCode == http.StatusNotModified {
 		resp.Body.Close()

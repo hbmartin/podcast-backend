@@ -29,7 +29,7 @@ import (
 
 // SocialPushFunc delivers one social push event (Slice 8): the wiring in
 // main.go bridges it to the task queue or a direct notifier goroutine.
-type SocialPushFunc func(targetUserID int64, pushType int, actorHandle, actorDisplayName string, data map[string]string)
+type SocialPushFunc func(ctx context.Context, targetUserID int64, pushType int, actorHandle, actorDisplayName string, data map[string]string)
 
 type AppAttestVerifier interface {
 	VerifyAttestation(challenge, attestationCBOR, keyID []byte) (pubKey, receipt []byte, environment string, err error)
@@ -229,9 +229,9 @@ func getValidationErrorMsg(fe validator.FieldError) string {
 }
 
 // notifySocial fires the social push seam if it has been wired (Slice 8).
-func (h Handlers) notifySocial(targetUserID int64, pushType int, actorHandle, actorDisplayName string, data map[string]string) {
+func (h Handlers) notifySocial(ctx context.Context, targetUserID int64, pushType int, actorHandle, actorDisplayName string, data map[string]string) {
 	if h.SocialPush == nil || *h.SocialPush == nil {
 		return
 	}
-	(*h.SocialPush)(targetUserID, pushType, actorHandle, actorDisplayName, data)
+	(*h.SocialPush)(ctx, targetUserID, pushType, actorHandle, actorDisplayName, data)
 }

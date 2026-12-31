@@ -402,7 +402,7 @@ func (h Handlers) PostSocialListInvite(w http.ResponseWriter, r *http.Request) {
 		writeProto(w, http.StatusOK, &pb.SocialAck{Success: true})
 		return
 	}
-	h.notifySocial(target.UserID, push.SocialPushListInvite,
+	h.notifySocial(r.Context(), target.UserID, push.SocialPushListInvite,
 		ownerProfile.Handle, ownerProfile.DisplayName,
 		map[string]string{"list_id": strconv.FormatInt(req.ListId, 10)})
 	writeProto(w, http.StatusOK, &pb.SocialAck{Success: true})

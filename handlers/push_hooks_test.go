@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"net/http"
 	"testing"
 
@@ -25,7 +26,7 @@ type recordedPush struct {
 
 func pushRecordingRouter(m *socialMock) (*http.ServeMux, *[]recordedPush) {
 	var recorded []recordedPush
-	var seam SocialPushFunc = func(targetUserID int64, pushType int, actorHandle, actorDisplayName string, data map[string]string) {
+	var seam SocialPushFunc = func(_ context.Context, targetUserID int64, pushType int, actorHandle, actorDisplayName string, data map[string]string) {
 		recorded = append(recorded, recordedPush{target: targetUserID, kind: pushType, actor: actorHandle, data: data})
 	}
 	h := Handlers{Queries: m, Config: testAuthConfig, SocialPush: &seam}

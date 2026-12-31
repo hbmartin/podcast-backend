@@ -209,7 +209,7 @@ func TestAPNsEndpointOverrideRequiresE2EEnvironment(t *testing.T) {
 	assert.Equal(t, push.SandboxEndpoint, sandbox)
 }
 
-func TestPushHooksStillQueueAfterShutdownStarts(t *testing.T) {
+func TestPushHooksIgnoreCancellation(t *testing.T) {
 	server, err := miniredis.Run()
 	require.NoError(t, err)
 	defer server.Close()
@@ -217,12 +217,10 @@ func TestPushHooksStillQueueAfterShutdownStarts(t *testing.T) {
 	require.NoError(t, err)
 	defer queueClient.Close()
 
-	ctx, shutdown := context.WithCancel(context.Background())
-	newEpisodes := newEpisodesHook(ctx, queueClient)
-	socialPush := socialPushHook(ctx, queueClient)
-	shutdown()
-	newEpisodes("podcast-1", []string{"episode-1"})
-	socialPush(7, 1, "ada", "Ada", nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	newEpisodesHook(queueClient)(ctx, "podcast-1", []string{"episode-1"})
+	socialPushHook(queueClient)(ctx, 7, 1, "ada", "Ada", nil)
 
 	inspector := asynq.NewInspector(asynq.RedisClientOpt{Addr: server.Addr()})
 	defer inspector.Close()

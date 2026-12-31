@@ -289,7 +289,7 @@ func (h Handlers) PostGroupInvite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !h.mutedBy(r, target.UserID, user.ID) {
-		h.notifySocial(target.UserID, push.SocialPushGroupInvite, profile.Handle, profile.DisplayName,
+		h.notifySocial(r.Context(), target.UserID, push.SocialPushGroupInvite, profile.Handle, profile.DisplayName,
 			map[string]string{"group_id": strconv.FormatInt(req.GroupId, 10)})
 	}
 	writeProto(w, http.StatusOK, &pb.SocialAck{Success: true})

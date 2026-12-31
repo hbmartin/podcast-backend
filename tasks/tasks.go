@@ -11,9 +11,12 @@ import (
 	"time"
 
 	"github.com/hibiken/asynq"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/hbmartin/podcast-backend/errs"
 	"github.com/hbmartin/podcast-backend/metrics"
+	"github.com/hbmartin/podcast-backend/telemetry"
 )
 
 // Task types. Each type is routed to a matching handler registered on the
@@ -122,14 +125,24 @@ func (qc *QueueClient) ObserveQueueAge(ctx context.Context) {
 }
 
 // Enqueue places a raw task on the queue. Prefer the typed helpers below.
-func (qc *QueueClient) Enqueue(ctx context.Context, task *asynq.Task, opts ...asynq.Option) error {
+func (qc *QueueClient) Enqueue(ctx context.Context, typename string, payload []byte, opts ...asynq.Option) error {
 	const op errs.Op = "tasks/QueueClient.Enqueue"
 
 	if qc == nil || qc.client == nil {
 		return errs.E(op, errs.Internal, "task queue is not enabled")
 	}
 
-	if _, err := qc.client.EnqueueContext(ctx, task, opts...); err != nil {
+	ctx, span := telemetry.StartCall(ctx, "enqueue "+typename, trace.WithSpanKind(trace.SpanKindProducer),
+		trace.WithAttributes(attribute.String("messaging.system", "asynq")))
+	_, err := qc.client.EnqueueContext(ctx, asynq.NewTaskWithHeaders(typename, payload, traceHeaders(ctx)), opts...)
+	if errors.Is(err, asynq.ErrTaskIDConflict) {
+		// The task is already queued, which callers treat as success.
+		span.SetAttributes(attribute.Bool("messaging.asynq.duplicate", true))
+		telemetry.End(span, nil)
+	} else {
+		telemetry.End(span, err)
+	}
+	if err != nil {
 		return errs.E(op, errs.Internal, err)
 	}
 	return nil
@@ -150,12 +163,11 @@ func (qc *QueueClient) EnqueuePodcastRefreshJob(ctx context.Context, uuid, feedU
 		return errs.E(op, errs.Internal, err)
 	}
 
-	task := asynq.NewTask(TypePodcastRefresh, payload)
 	opts := []asynq.Option{asynq.Timeout(2 * time.Minute), asynq.Retention(15 * time.Minute)}
 	if jobID != "" {
 		opts = append(opts, asynq.TaskID("podcast-refresh:"+jobID))
 	}
-	if err := qc.Enqueue(ctx, task, opts...); err != nil {
+	if err := qc.Enqueue(ctx, TypePodcastRefresh, payload, opts...); err != nil {
 		if errors.Is(err, asynq.ErrTaskIDConflict) {
 			return nil
 		}
@@ -173,8 +185,7 @@ func (qc *QueueClient) EnqueueOpmlImport(ctx context.Context, feedURLs []string)
 		return errs.E(op, errs.Internal, err)
 	}
 
-	task := asynq.NewTask(TypeOpmlImport, payload)
-	if err := qc.Enqueue(ctx, task, asynq.Queue(QueueLow), asynq.Timeout(10*time.Minute)); err != nil {
+	if err := qc.Enqueue(ctx, TypeOpmlImport, payload, asynq.Queue(QueueLow), asynq.Timeout(10*time.Minute)); err != nil {
 		return errs.E(op, err)
 	}
 	return nil
@@ -188,7 +199,7 @@ func (qc *QueueClient) EnqueueSocialPush(ctx context.Context, payload SocialPush
 	if err != nil {
 		return errs.E(op, errs.Internal, err)
 	}
-	if err := qc.Enqueue(ctx, asynq.NewTask(TypeSocialPush, raw), asynq.Timeout(5*time.Minute)); err != nil {
+	if err := qc.Enqueue(ctx, TypeSocialPush, raw, asynq.Timeout(5*time.Minute)); err != nil {
 		return errs.E(op, err)
 	}
 	return nil
@@ -204,8 +215,7 @@ func (qc *QueueClient) EnqueueNotifyNewEpisodes(ctx context.Context, podcastUUID
 		return errs.E(op, errs.Internal, err)
 	}
 
-	task := asynq.NewTask(TypeNotifyNewEpisodes, payload)
-	if err := qc.Enqueue(ctx, task, asynq.Timeout(30*time.Minute)); err != nil {
+	if err := qc.Enqueue(ctx, TypeNotifyNewEpisodes, payload, asynq.Timeout(30*time.Minute)); err != nil {
 		return errs.E(op, err)
 	}
 	return nil
@@ -216,8 +226,7 @@ func (qc *QueueClient) EnqueueNotifyNewEpisodes(ctx context.Context, podcastUUID
 func (qc *QueueClient) EnqueueRefreshDuePodcasts(ctx context.Context) error {
 	const op errs.Op = "tasks/QueueClient.EnqueueRefreshDuePodcasts"
 
-	task := asynq.NewTask(TypeRefreshDuePodcasts, nil)
-	if err := qc.Enqueue(ctx, task, asynq.Queue(QueueLow), asynq.TaskID(TypeRefreshDuePodcasts), asynq.Timeout(15*time.Minute)); err != nil {
+	if err := qc.Enqueue(ctx, TypeRefreshDuePodcasts, nil, asynq.Queue(QueueLow), asynq.TaskID(TypeRefreshDuePodcasts), asynq.Timeout(15*time.Minute)); err != nil {
 		// a sweep already waiting in the queue is not an error
 		if errors.Is(err, asynq.ErrTaskIDConflict) {
 			return nil
@@ -228,8 +237,7 @@ func (qc *QueueClient) EnqueueRefreshDuePodcasts(ctx context.Context) error {
 }
 
 func (qc *QueueClient) EnqueueObjectCleanup(ctx context.Context) error {
-	task := asynq.NewTask(TypeObjectCleanup, nil)
-	if err := qc.Enqueue(ctx, task, asynq.Queue(QueueLow), asynq.TaskID(TypeObjectCleanup), asynq.Retention(15*time.Minute), asynq.Timeout(5*time.Minute)); err != nil {
+	if err := qc.Enqueue(ctx, TypeObjectCleanup, nil, asynq.Queue(QueueLow), asynq.TaskID(TypeObjectCleanup), asynq.Retention(15*time.Minute), asynq.Timeout(5*time.Minute)); err != nil {
 		if errors.Is(err, asynq.ErrTaskIDConflict) {
 			return nil
 		}
@@ -239,8 +247,7 @@ func (qc *QueueClient) EnqueueObjectCleanup(ctx context.Context) error {
 }
 
 func (qc *QueueClient) EnqueueCorpusLegacyImport(ctx context.Context) error {
-	task := asynq.NewTask(TypeCorpusLegacyImport, nil)
-	if err := qc.Enqueue(ctx, task, asynq.Queue(QueueLow), asynq.TaskID(TypeCorpusLegacyImport), asynq.Retention(time.Hour), asynq.Timeout(30*time.Minute)); err != nil {
+	if err := qc.Enqueue(ctx, TypeCorpusLegacyImport, nil, asynq.Queue(QueueLow), asynq.TaskID(TypeCorpusLegacyImport), asynq.Retention(time.Hour), asynq.Timeout(30*time.Minute)); err != nil {
 		if errors.Is(err, asynq.ErrTaskIDConflict) {
 			return nil
 		}
@@ -253,8 +260,7 @@ func (qc *QueueClient) EnqueueCorpusLegacyImport(ctx context.Context) error {
 // The handler no-ops once aliases exist, so re-enqueueing at every web
 // startup is cheap; asynq.TaskID de-duplicates concurrent replicas.
 func (qc *QueueClient) EnqueueAliasBackfill(ctx context.Context) error {
-	task := asynq.NewTask(TypeAliasBackfill, nil)
-	if err := qc.Enqueue(ctx, task, asynq.Queue(QueueLow), asynq.TaskID(TypeAliasBackfill), asynq.Retention(time.Hour), asynq.Timeout(30*time.Minute)); err != nil {
+	if err := qc.Enqueue(ctx, TypeAliasBackfill, nil, asynq.Queue(QueueLow), asynq.TaskID(TypeAliasBackfill), asynq.Retention(time.Hour), asynq.Timeout(30*time.Minute)); err != nil {
 		if errors.Is(err, asynq.ErrTaskIDConflict) {
 			return nil
 		}
@@ -273,8 +279,7 @@ func (qc *QueueClient) EnqueueSightingFetch(ctx context.Context, sightingID int6
 		return errs.E(op, errs.Internal, err)
 	}
 
-	task := asynq.NewTask(TypeSightingFetch, payload)
-	if err := qc.Enqueue(ctx, task, asynq.Queue(QueueLow), asynq.Timeout(2*time.Minute)); err != nil {
+	if err := qc.Enqueue(ctx, TypeSightingFetch, payload, asynq.Queue(QueueLow), asynq.Timeout(2*time.Minute)); err != nil {
 		return errs.E(op, err)
 	}
 	return nil
@@ -288,7 +293,7 @@ func (qc *QueueClient) EnqueueGroupPostFanout(ctx context.Context, payload Group
 		return errs.E(op, errs.Internal, err)
 	}
 	taskID := fmt.Sprintf("%s:%d", TypeGroupPostFanout, payload.PostID)
-	if err := qc.Enqueue(ctx, asynq.NewTask(TypeGroupPostFanout, raw),
+	if err := qc.Enqueue(ctx, TypeGroupPostFanout, raw,
 		asynq.Queue(QueueLow), asynq.TaskID(taskID), asynq.Timeout(30*time.Minute)); err != nil {
 		if errors.Is(err, asynq.ErrTaskIDConflict) {
 			return nil
